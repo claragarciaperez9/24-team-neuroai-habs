@@ -1,5 +1,38 @@
 # Your local runs. Results that matter come back from `habs ls`, not from here.
-out/
+# Local Python environments
 .venv/
+venv/
+env/
+habs-venv/
+
+# Downloaded/large datasets; keep the small sample/ directory
+/data/
+
+# Local runs and generated output
+out/
+logs/
+
+# Python and notebook caches
 __pycache__/
 *.pyc
+*.pyo
+*.egg-info/
+.ipynb_checkpoints/
+
+# Local secrets and environment variables
+.env
+.env.*
+!.env.example
+
+# Logs and editor/OS files
+*.log
+.DS_Store
+Thumbs.db
+
+# Generated model artifacts (unless explicitly intended to be shared)
+*.pt
+*.pth
+*.onnx
+*.h5
+*.joblib
+*.pkl

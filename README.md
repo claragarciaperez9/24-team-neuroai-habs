@@ -63,7 +63,7 @@ This download is for working on your own machine. A GPU run needs none of it —
 
 ## 3 · Your code
 
-[`process.py`](process.py) is the only file you have to change.
+[`process.py`](process.py) is the HABS entry point.
 
 ```python
 def process(data_dir: Path, out_dir: Path) -> None:
@@ -75,6 +75,35 @@ team. Everything you write into `out_dir` is kept and is yours.
 Put dependencies in [`requirements.txt`](requirements.txt) — CUDA and PyTorch are
 already in the image. For examples and setup instructions, see the
 [starting notebooks](starting_notebooks/README.md).
+
+### Arousal CNN-GRU pipeline
+
+The `AROUSA_PREDICTION/` package turns the real-time decoding notebook into a
+reusable training and prediction pipeline:
+
+- `load_signals.py` matches video marker pairs to `rating_arousal`, extracts
+  ECG, respiration and GSR, normalizes each participant/day with its
+  eyes-closed resting-state interval, and creates 2-second windows at 250 Hz.
+- `train.py` trains the CNN-GRU and evaluates later videos, using a chronological
+  70/30 split within each participant/day recording.
+- `model.py` defines the CNN-GRU and exposes `load_model` / `predict_video` for
+  predictions from a saved checkpoint.
+- Root `process.py` connects the package to the HABS workflow.
+
+The input data root must contain `labels_train.csv` and matching
+`PREPROCESSED/P*/` or `CURATED/P*/` emotion-video and resting-state BDFs,
+including their `.record_map` sidecars. Arousal is grouped into Low (1–3),
+Medium (4–7), and High (8–9). Trials without ratings are excluded.
+This split measures performance on later videos for participants seen during
+training; it is not an unseen-participant evaluation.
+
+The HABS workflow writes the model checkpoint, `predictions.csv`, `metrics.json`,
+`training.log`, and training-loss, confusion-matrix, and class-distribution plots
+to its output directory. To run locally from the repository root:
+
+```bash
+python -m AROUSA_PREDICTION.train --data-dir ./data --out-dir ./out
+```
 
 ## 4 · Run it on your machine
 

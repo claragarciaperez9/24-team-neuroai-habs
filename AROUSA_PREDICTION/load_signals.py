@@ -233,8 +233,14 @@ def _labeled_video_events(
 
     unmatched = [key for key, rows in labels_by_markers.items() if rows]
     if unmatched:
-        raise ValueError(
-            f"Labeled marker pairs are absent from the recording: {unmatched}."
+        unmatched_count = sum(len(labels_by_markers[key]) for key in unmatched)
+        LOGGER.warning(
+            "%s day %d: excluding %d labeled trial(s) whose marker pairs are "
+            "absent from the recording: %s.",
+            participant_id,
+            day,
+            unmatched_count,
+            unmatched,
         )
     for previous, current in zip(intervals, intervals[1:]):
         if current[2] < previous[3]:

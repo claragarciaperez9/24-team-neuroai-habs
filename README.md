@@ -93,7 +93,8 @@ reusable training and prediction pipeline:
 The input data root must contain `labels_train.csv` and matching
 `PREPROCESSED/P*/` or `CURATED/P*/` emotion-video and resting-state BDFs,
 including their `.record_map` sidecars. Arousal is grouped into Low (1–3),
-Medium (4–7), and High (8–9). Trials without ratings are excluded.
+Medium (4–7), and High (8–9). Trials without ratings or without matching
+recording markers are excluded with a log message.
 This split measures performance on later videos for participants seen during
 training; it is not an unseen-participant evaluation.
 

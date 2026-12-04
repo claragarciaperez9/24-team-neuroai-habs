@@ -21,7 +21,12 @@ from sklearn.metrics import (
 from torch.nn.utils.rnn import pad_sequence
 from torch.utils.data import DataLoader, Dataset
 
-from .load_signals import CLASS_NAMES, VideoSequence, load_video_sequences
+from .load_signals import (
+    CLASS_NAMES,
+    WINDOW_SECONDS,
+    VideoSequence,
+    load_video_sequences,
+)
 from .model import RealTimeArousalNet
 
 DEFAULT_EPOCHS = 15
@@ -66,6 +71,30 @@ def _metric_summary(
             f1_score(targets, predictions, labels=[0, 1, 2], average="macro", zero_division=0)
         ),
     }
+
+
+def _prefix_video_metric_summaries(
+    targets: list[int], predictions_by_video: list[list[int]]
+) -> list[dict[str, float | int]]:
+    summaries = []
+    max_windows = max(
+        (len(predictions) for predictions in predictions_by_video), default=0
+    )
+    for window_index in range(max_windows):
+        prefix_targets = []
+        prefix_predictions = []
+        for target, predictions in zip(targets, predictions_by_video):
+            if len(predictions) > window_index:
+                prefix_targets.append(target)
+                prefix_predictions.append(predictions[window_index])
+        summaries.append(
+            {
+                "elapsed_seconds": (window_index + 1) * WINDOW_SECONDS,
+                "videos_evaluated": len(prefix_targets),
+                **_metric_summary(prefix_targets, prefix_predictions),
+            }
+        )
+    return summaries
 
 
 def _setup_logger(out_dir: Path) -> logging.Logger:
@@ -231,6 +260,8 @@ def run_training(
     window_targets: list[int] = []
     window_predictions: list[int] = []
     prediction_rows: list[dict[str, object]] = []
+    prefix_predictions_by_video: list[list[int]] = []
+    prefix_prediction_rows: list[dict[str, object]] = []
     with torch.inference_mode():
         for batch in test_loader:
             xb, _, lengths, _, samples = batch
@@ -239,37 +270,59 @@ def run_training(
             for index, sample in enumerate(samples):
                 length = int(lengths[index].item())
                 sequence_probs = probabilities[index, :length]
+                sequence_predictions = sequence_probs.argmax(dim=-1).tolist()
                 last_probabilities = sequence_probs[-1]
-                prediction = int(last_probabilities.argmax().item())
+                prediction = sequence_predictions[-1]
                 video_targets.append(sample.label)
                 video_predictions.append(prediction)
                 window_targets.extend([sample.label] * length)
-                window_predictions.extend(sequence_probs.argmax(dim=-1).tolist())
+                window_predictions.extend(sequence_predictions)
+                prefix_predictions_by_video.append(sequence_predictions)
+                prediction_metadata = {
+                    "participant_id": sample.participant_id,
+                    "day": sample.day,
+                    "video_order": sample.order,
+                    "start_marker": sample.start_marker,
+                    "end_marker": sample.end_marker,
+                    "rating_arousal": sample.rating_arousal,
+                    "true_class": CLASS_NAMES[sample.label],
+                    "valid_windows": length,
+                }
                 prediction_rows.append(
                     {
-                        "participant_id": sample.participant_id,
-                        "day": sample.day,
-                        "video_order": sample.order,
-                        "start_marker": sample.start_marker,
-                        "end_marker": sample.end_marker,
-                        "rating_arousal": sample.rating_arousal,
-                        "true_class": CLASS_NAMES[sample.label],
+                        **prediction_metadata,
                         "predicted_class": CLASS_NAMES[prediction],
                         "prob_low": float(last_probabilities[0].item()),
                         "prob_medium": float(last_probabilities[1].item()),
                         "prob_high": float(last_probabilities[2].item()),
-                        "valid_windows": length,
                     }
                 )
+                for window_index, prefix_probabilities in enumerate(sequence_probs):
+                    prefix_prediction_rows.append(
+                        {
+                            **prediction_metadata,
+                            "elapsed_seconds": (window_index + 1) * WINDOW_SECONDS,
+                            "windows_seen": window_index + 1,
+                            "predicted_class": CLASS_NAMES[
+                                sequence_predictions[window_index]
+                            ],
+                            "prob_low": float(prefix_probabilities[0].item()),
+                            "prob_medium": float(prefix_probabilities[1].item()),
+                            "prob_high": float(prefix_probabilities[2].item()),
+                        }
+                    )
 
     video_metrics = _metric_summary(video_targets, video_predictions)
     window_metrics = _metric_summary(window_targets, window_predictions)
+    prefix_video_metrics = _prefix_video_metric_summaries(
+        video_targets, prefix_predictions_by_video
+    )
     metrics: dict[str, object] = {
         "device": str(device),
         "epochs": epochs,
         "batch_size": batch_size,
         "seed": seed,
-        "window_seconds": 2,
+        "window_seconds": WINDOW_SECONDS,
         "sampling_rate_hz": 250,
         "class_names": list(CLASS_NAMES),
         "split": "chronological 70/30 within each participant/day recording",
@@ -277,6 +330,7 @@ def run_training(
         "held_out_videos": len(test_sequences),
         "held_out_windows": len(window_targets),
         "held_out_video_metrics_last_window": video_metrics,
+        "held_out_video_metrics_by_elapsed_seconds": prefix_video_metrics,
         "held_out_window_metrics": window_metrics,
         "held_out_video_classification_report": classification_report(
             video_targets,
@@ -294,13 +348,16 @@ def run_training(
             "model_state_dict": model.cpu().state_dict(),
             "model_config": {"num_classes": len(CLASS_NAMES), "hidden_size": 64},
             "class_names": list(CLASS_NAMES),
-            "window_seconds": 2,
+            "window_seconds": WINDOW_SECONDS,
             "sampling_rate_hz": 250,
             "seed": seed,
         },
         checkpoint_path,
     )
     pd.DataFrame(prediction_rows).to_csv(out_dir / "predictions.csv", index=False)
+    pd.DataFrame(prefix_prediction_rows).to_csv(
+        out_dir / "prefix_predictions.csv", index=False
+    )
     (out_dir / "metrics.json").write_text(
         json.dumps(metrics, indent=2), encoding="utf-8"
     )
@@ -318,6 +375,16 @@ def run_training(
         video_metrics["balanced_accuracy"],
         video_metrics["macro_f1"],
     )
+    for prefix_metrics in prefix_video_metrics:
+        logger.info(
+            "Held-out at %ds (%d videos): accuracy=%.3f, "
+            "balanced_accuracy=%.3f, macro_f1=%.3f.",
+            prefix_metrics["elapsed_seconds"],
+            prefix_metrics["videos_evaluated"],
+            prefix_metrics["accuracy"],
+            prefix_metrics["balanced_accuracy"],
+            prefix_metrics["macro_f1"],
+        )
     logger.info("Saved model, predictions, metrics, and plots to %s.", out_dir)
     for name in ("arousa_prediction", "AROUSA_PREDICTION"):
         configured_logger = logging.getLogger(name)

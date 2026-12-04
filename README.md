@@ -98,9 +98,12 @@ recording markers are excluded with a log message.
 This split measures performance on later videos for participants seen during
 training; it is not an unseen-participant evaluation.
 
-The HABS workflow writes the model checkpoint, `predictions.csv`, `metrics.json`,
+The HABS workflow writes the model checkpoint, `predictions.csv` (final-window
+predictions), `prefix_predictions.csv` (a prediction after each cumulative
+2-second window), `metrics.json` (including metrics at 2, 4, 6, ... seconds),
 `training.log`, and training-loss, confusion-matrix, and class-distribution plots
-to its output directory. To run locally from the repository root:
+to its output directory. Videos shorter than a checkpoint are excluded from that
+checkpoint's metrics. To run locally from the repository root:
 
 ```bash
 python -m AROUSA_PREDICTION.train --data-dir ./data --out-dir ./out

@@ -11,14 +11,17 @@ import re
 
 import numpy as np
 import pandas as pd
-from scipy.signal import resample_poly
+from scipy.signal import butter, resample_poly, sosfilt
+from sklearn.model_selection import GroupShuffleSplit
 
 from .bdf_loader import load_bdf
 
 LOGGER = logging.getLogger(__name__)
 TARGET_FS = 250
-WINDOW_SECONDS = 2
-WINDOW_SAMPLES = TARGET_FS * WINDOW_SECONDS
+STRIDE_SECONDS = 2
+CONTEXT_SECONDS = 10
+STRIDE_SAMPLES = TARGET_FS * STRIDE_SECONDS
+CONTEXT_SAMPLES = TARGET_FS * CONTEXT_SECONDS
 CLASS_NAMES = ("Low", "Medium", "High")
 RECORDING_PATTERN = re.compile(
     r"(?P<participant>P\d+)_day-(?P<day>\d+)_task-"
@@ -59,9 +62,9 @@ def _arousal_class(value: object) -> tuple[float, int] | None:
     rating = float(rating)
     if not 1 <= rating <= 9:
         raise ValueError(f"Arousal rating must be in [1, 9], got {rating}.")
-    if rating <= 3:
+    if rating <= 3.5:
         return rating, 0
-    if rating <= 7:
+    if rating < 6.5:
         return rating, 1
     return rating, 2
 
@@ -78,19 +81,20 @@ def _marker_code(value: object) -> int | None:
 
 def _recordings(data_dir: Path) -> dict[tuple[str, int, str], Path]:
     recordings: dict[tuple[str, int, str], Path] = {}
-    base = data_dir / "PREPROCESSED"
-    if not base.is_dir():
-        return recordings
-    for path in sorted(base.glob("P*/P*_day-*_task-*_multimodal.bdf")):
-        match = RECORDING_PATTERN.fullmatch(path.name)
-        if match is None:
+    for folder in ("PREPROCESSED", "CURATED"):
+        base = data_dir / folder
+        if not base.is_dir():
             continue
-        key = (
-            match.group("participant"),
-            int(match.group("day")),
-            match.group("task"),
-        )
-        recordings[key] = path
+        for path in sorted(base.glob("P*/P*_day-*_task-*_multimodal.bdf")):
+            match = RECORDING_PATTERN.fullmatch(path.name)
+            if match is None:
+                continue
+            key = (
+                match.group("participant"),
+                int(match.group("day")),
+                match.group("task"),
+            )
+            recordings.setdefault(key, path)
     return recordings
 
 
@@ -135,6 +139,36 @@ def _load_recording(path: Path) -> tuple[float, pd.DataFrame, pd.DataFrame, list
     return sampling_rate, signals, channels, events
 
 
+def preprocess_continuous_signals(values: np.ndarray, sampling_rate: float) -> np.ndarray:
+    """Apply causal physiological bandpass/lowpass filtering per channel.
+
+    Compatible with real-time streaming via causal IIR filters (sosfilt).
+    Input shape: (3, samples) -> [ECG, Respiration, GSR].
+    """
+    nyquist = 0.5 * sampling_rate
+    filtered = np.empty_like(values, dtype=np.float64)
+
+    # 1. ECG: 0.5 - 40 Hz bandpass
+    ecg_low = min(0.5 / nyquist, 0.99)
+    ecg_high = min(40.0 / nyquist, 0.99)
+    sos_ecg = butter(4, [ecg_low, ecg_high], btype="bandpass", output="sos")
+    filtered[0] = sosfilt(sos_ecg, values[0])
+
+    # 2. Respiration: 0.05 - 1.0 Hz bandpass
+    resp_low = min(0.05 / nyquist, 0.99)
+    resp_high = min(1.0 / nyquist, 0.99)
+    sos_resp = butter(3, [resp_low, resp_high], btype="bandpass", output="sos")
+    filtered[1] = sosfilt(sos_resp, values[1])
+
+    # 3. GSR: Phasic component via causal bandpass (0.03 - 1.0 Hz) to remove slow session drift
+    gsr_low = min(0.03 / nyquist, 0.99)
+    gsr_high = min(1.0 / nyquist, 0.99)
+    sos_gsr = butter(3, [gsr_low, gsr_high], btype="bandpass", output="sos")
+    filtered[2] = sosfilt(sos_gsr, values[2])
+
+    return filtered
+
+
 def calculate_resting_baseline(path: str | Path) -> RestingBaseline:
     """Calculate the training-compatible baseline from an eyes-closed recording."""
     sampling_rate, signals, channels, events = _load_recording(path)
@@ -148,10 +182,11 @@ def calculate_resting_baseline(path: str | Path) -> RestingBaseline:
     if ends[0] <= starts[0]:
         raise ValueError("Resting-state marker 10005 must follow marker 10004.")
 
-    baseline = signals.loc[
-        signals["time_s"].ge(starts[0]) & signals["time_s"].lt(ends[0]),
-        signal_names,
-    ].to_numpy(dtype=np.float64).T
+    raw_values = signals[signal_names].to_numpy(dtype=np.float64).T
+    filtered_values = preprocess_continuous_signals(raw_values, sampling_rate)
+
+    mask = signals["time_s"].ge(starts[0]) & signals["time_s"].lt(ends[0])
+    baseline = filtered_values[:, mask.to_numpy()]
     if baseline.shape[1] == 0:
         raise ValueError("No resting-state samples fall between markers 10004 and 10005.")
 
@@ -227,11 +262,12 @@ def _labeled_video_events(
             continue
 
         rating, label = matching_labels.popleft()
-        adjusted_start = start_s if pair_order == 0 else max(0.0, start_s - 1.0)
-        adjusted_end = min(recording_duration_s, end_s + 5.0)
-        if adjusted_end - adjusted_start < WINDOW_SECONDS:
+        # Use exact video boundaries to avoid post-video SAM rating motor artifacts
+        adjusted_start = max(0.0, start_s)
+        adjusted_end = min(recording_duration_s, end_s)
+        if adjusted_end - adjusted_start < STRIDE_SECONDS:
             LOGGER.warning(
-                "%s day %d marker pair %d/%d is shorter than one model window; skipping.",
+                "%s day %d marker pair %d/%d is shorter than one stride window; skipping.",
                 participant_id,
                 day,
                 start_marker,
@@ -262,43 +298,52 @@ def _labeled_video_events(
             unmatched,
         )
     for previous, current in zip(intervals, intervals[1:]):
-        if current[2] < previous[3]:
+        if current[3] < previous[4]:
             raise ValueError(
-                "Adjusted video windows overlap; inspect marker timing before training."
+                "Video windows overlap; inspect marker timing before training."
             )
     return intervals
 
 
 def _video_windows(
-    values: np.ndarray,
+    filtered_values: np.ndarray,
     start_s: float,
     end_s: float,
     sampling_rate: float,
     mean: np.ndarray,
     std: np.ndarray,
 ) -> np.ndarray:
-    start_idx = max(0, min(int(np.ceil(start_s * sampling_rate)), values.shape[1]))
-    end_idx = max(start_idx, min(int(np.ceil(end_s * sampling_rate)), values.shape[1]))
-    segment = values[:, start_idx:end_idx]
+    """Extract causal 10s context windows every 2s (shape: [steps, 3, CONTEXT_SAMPLES])."""
+    start_idx = max(0, min(int(np.ceil(start_s * sampling_rate)), filtered_values.shape[1]))
+    end_idx = max(start_idx, min(int(np.ceil(end_s * sampling_rate)), filtered_values.shape[1]))
+    segment = filtered_values[:, start_idx:end_idx]
     if segment.shape[1] == 0:
-        return np.empty((0, 3, WINDOW_SAMPLES), dtype=np.float32)
+        return np.empty((0, 3, CONTEXT_SAMPLES), dtype=np.float32)
 
     normalized = (segment - mean[:, None]) / std[:, None]
     ratio = Fraction(TARGET_FS / sampling_rate).limit_denominator(1000)
     resampled = resample_poly(normalized, ratio.numerator, ratio.denominator, axis=1)
-    window_count = resampled.shape[1] // WINDOW_SAMPLES
-    if window_count == 0:
-        return np.empty((0, 3, WINDOW_SAMPLES), dtype=np.float32)
-    resampled = resampled[:, : window_count * WINDOW_SAMPLES]
-    return (
-        resampled.reshape(3, window_count, WINDOW_SAMPLES)
-        .transpose(1, 0, 2)
-        .astype(np.float32, copy=False)
-    )
+
+    total_samples = resampled.shape[1]
+    step_count = total_samples // STRIDE_SAMPLES
+    if step_count == 0:
+        return np.empty((0, 3, CONTEXT_SAMPLES), dtype=np.float32)
+
+    windows = np.zeros((step_count, 3, CONTEXT_SAMPLES), dtype=np.float32)
+    for step in range(step_count):
+        end_sample = (step + 1) * STRIDE_SAMPLES
+        begin_sample = max(0, end_sample - CONTEXT_SAMPLES)
+        chunk = resampled[:, begin_sample:end_sample]
+        # Left-pad with zeros (baseline mean) during the initial seconds (< 10s)
+        windows[step, :, CONTEXT_SAMPLES - chunk.shape[1] :] = chunk
+
+    return windows
 
 
-def load_video_sequences(data_dir: Path) -> list[VideoSequence]:
-    """Load each labeled video as a normalized sequence of non-overlapping 2s windows."""
+def load_video_sequences(
+    data_dir: Path, test_size: float = 0.25, seed: int = 42
+) -> list[VideoSequence]:
+    """Load each labeled video as causal 10s context windows stepped every 2s."""
     data_dir = Path(data_dir)
     labels_path = data_dir / "labels_train.csv"
     if not labels_path.is_file():
@@ -332,7 +377,8 @@ def load_video_sequences(data_dir: Path) -> list[VideoSequence]:
     )
     if not video_keys:
         raise FileNotFoundError(
-            f"No emotion-video BDFs found under {data_dir / 'PREPROCESSED'}."
+            f"No emotion-video BDFs found under {data_dir / 'PREPROCESSED'} "
+            f"or {data_dir / 'CURATED'}."
         )
 
     sequences: list[VideoSequence] = []
@@ -375,14 +421,16 @@ def load_video_sequences(data_dir: Path) -> list[VideoSequence]:
             day,
             recording_duration_s,
         )
-        values = signals[signal_names].to_numpy(dtype=np.float64).T
+        raw_values = signals[signal_names].to_numpy(dtype=np.float64).T
+        filtered_values = preprocess_continuous_signals(raw_values, video_fs)
+
         group_sequences: list[VideoSequence] = []
         for interval in intervals:
             order, start_marker, end_marker, start_s, end_s, label, rating = interval
-            windows = _video_windows(values, start_s, end_s, video_fs, mean, std)
+            windows = _video_windows(filtered_values, start_s, end_s, video_fs, mean, std)
             if len(windows) == 0:
                 LOGGER.warning(
-                    "%s day %d marker pair %d/%d has no complete 2s window; skipping.",
+                    "%s day %d marker pair %d/%d has no complete 2s step; skipping.",
                     participant_id,
                     day,
                     start_marker,
@@ -403,14 +451,6 @@ def load_video_sequences(data_dir: Path) -> list[VideoSequence]:
                 )
             )
 
-        if len(group_sequences) > 1:
-            train_count = min(
-                max(int(0.70 * len(group_sequences)), 1), len(group_sequences) - 1
-            )
-            group_sequences = [
-                replace(sequence, split="train" if index < train_count else "test")
-                for index, sequence in enumerate(group_sequences)
-            ]
         LOGGER.info(
             "%s day %d: loaded %d video sequence(s) from %s at %.0f Hz.",
             participant_id,
@@ -421,18 +461,32 @@ def load_video_sequences(data_dir: Path) -> list[VideoSequence]:
         )
         sequences.extend(group_sequences)
 
+    if not sequences:
+        raise ValueError("No valid video sequences were loaded.")
+
+    participants = np.array([seq.participant_id for seq in sequences])
+    unique_participants = np.unique(participants)
+    if len(unique_participants) < 2:
+        raise ValueError(
+            "Need at least 2 distinct participants to perform a subject-level split."
+        )
+
+    splitter = GroupShuffleSplit(n_splits=1, test_size=test_size, random_state=seed)
+    _, test_indices = next(splitter.split(sequences, groups=participants))
+    test_index_set = set(test_indices.tolist())
+
+    sequences = [
+        replace(seq, split="test" if idx in test_index_set else "train")
+        for idx, seq in enumerate(sequences)
+    ]
+
     train_count = sum(sequence.split == "train" for sequence in sequences)
     test_count = sum(sequence.split == "test" for sequence in sequences)
-    if train_count == 0 or test_count == 0:
-        raise ValueError(
-            "Need at least one training and one held-out video. Each participant/day "
-            "with multiple videos is split chronologically 70/30."
-        )
     LOGGER.info(
-        "Prepared %d videos (%d train, %d test) across %d participant/day recording(s).",
+        "Prepared %d videos (%d train, %d test) across %d participant(s).",
         len(sequences),
         train_count,
         test_count,
-        len(video_keys),
+        len(unique_participants),
     )
     return sequences

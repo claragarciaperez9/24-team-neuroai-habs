@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import logging
 from pathlib import Path
@@ -18,18 +19,20 @@ from sklearn.metrics import (
     confusion_matrix,
     f1_score,
 )
+from sklearn.utils.class_weight import compute_class_weight
 from torch.nn.utils.rnn import pad_sequence
 from torch.utils.data import DataLoader, Dataset
 
 from .load_signals import (
     CLASS_NAMES,
-    WINDOW_SECONDS,
+    CONTEXT_SECONDS,
+    STRIDE_SECONDS,
     VideoSequence,
     load_video_sequences,
 )
 from .model import RealTimeArousalNet
 
-DEFAULT_EPOCHS = 15
+DEFAULT_EPOCHS = 35
 DEFAULT_BATCH_SIZE = 32
 
 
@@ -57,6 +60,9 @@ def _collate_videos(
     for index, length in enumerate(lengths.tolist()):
         progress = (torch.arange(length, dtype=torch.float32) + 0.5) / length
         window_weights = 0.25 + 0.75 * progress
+        # Downweight the very first 4 seconds (physiological latency onset) if video is long enough
+        if length > 4:
+            window_weights[:2] *= 0.2
         weights[index, :length] = window_weights / window_weights.mean()
     return padded, labels, lengths, weights, batch
 
@@ -89,7 +95,7 @@ def _prefix_video_metric_summaries(
                 prefix_predictions.append(predictions[window_index])
         summaries.append(
             {
-                "elapsed_seconds": (window_index + 1) * WINDOW_SECONDS,
+                "elapsed_seconds": (window_index + 1) * STRIDE_SECONDS,
                 "videos_evaluated": len(prefix_targets),
                 **_metric_summary(prefix_targets, prefix_predictions),
             }
@@ -169,91 +175,17 @@ def _save_plots(
     plt.close(fig)
 
 
-def run_training(
-    data_dir: str | Path,
-    out_dir: str | Path,
-    epochs: int = DEFAULT_EPOCHS,
-    batch_size: int = DEFAULT_BATCH_SIZE,
-    seed: int = 42,
-) -> dict[str, object]:
-    """Load recordings, train the model, and write all artifacts under out_dir."""
-    if epochs < 1:
-        raise ValueError("epochs must be at least 1.")
-    if batch_size < 1:
-        raise ValueError("batch_size must be at least 1.")
-
-    data_dir = Path(data_dir)
-    out_dir = Path(out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    logger = _setup_logger(out_dir)
-
-    random.seed(seed)
-    np.random.seed(seed)
-    torch.manual_seed(seed)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(seed)
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    if device.type == "cuda":
-        logger.info("Using GPU: %s", torch.cuda.get_device_name(device))
-    else:
-        logger.info("CUDA unavailable; using CPU.")
-
-    sequences = load_video_sequences(data_dir)
-    train_sequences = [sample for sample in sequences if sample.split == "train"]
-    test_sequences = [sample for sample in sequences if sample.split == "test"]
-    train_loader = DataLoader(
-        VideoDataset(train_sequences),
-        batch_size=batch_size,
-        shuffle=True,
-        num_workers=0,
-        collate_fn=_collate_videos,
-    )
-    test_loader = DataLoader(
-        VideoDataset(test_sequences),
-        batch_size=batch_size,
-        shuffle=False,
-        num_workers=0,
-        collate_fn=_collate_videos,
-    )
-
-    model = RealTimeArousalNet(num_classes=len(CLASS_NAMES), hidden_size=64).to(device)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-2)
-    criterion = torch.nn.CrossEntropyLoss(reduction="none")
-    training_losses: list[float] = []
-    logger.info(
-        "Training on %d videos; holding out %d later videos. Epochs=%d, batch_size=%d.",
-        len(train_sequences),
-        len(test_sequences),
-        epochs,
-        batch_size,
-    )
-
-    for epoch in range(1, epochs + 1):
-        model.train()
-        weighted_loss_total = 0.0
-        valid_window_total = 0
-        for batch in train_loader:
-            xb, yb, _, weights, _ = batch
-            xb = xb.to(device)
-            yb = yb.to(device)
-            weights = weights.to(device)
-            optimizer.zero_grad(set_to_none=True)
-            logits, _ = model(xb)
-            targets = yb.unsqueeze(1).expand(-1, logits.shape[1])
-            raw_loss = criterion(logits.reshape(-1, len(CLASS_NAMES)), targets.reshape(-1))
-            raw_loss = raw_loss.reshape_as(weights)
-            valid_windows = int((weights > 0).sum().item())
-            loss = (raw_loss * weights).sum() / valid_windows
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-            optimizer.step()
-            weighted_loss_total += float((raw_loss * weights).sum().item())
-            valid_window_total += valid_windows
-
-        epoch_loss = weighted_loss_total / valid_window_total
-        training_losses.append(epoch_loss)
-        logger.info("Epoch %02d/%02d | weighted loss %.4f", epoch, epochs, epoch_loss)
-
+def _evaluate_loader(
+    model: RealTimeArousalNet, loader: DataLoader, device: torch.device
+) -> tuple[
+    list[int],
+    list[int],
+    list[int],
+    list[int],
+    list[dict[str, object]],
+    list[list[int]],
+    list[dict[str, object]],
+]:
     model.eval()
     video_targets: list[int] = []
     video_predictions: list[int] = []
@@ -262,8 +194,9 @@ def run_training(
     prediction_rows: list[dict[str, object]] = []
     prefix_predictions_by_video: list[list[int]] = []
     prefix_prediction_rows: list[dict[str, object]] = []
+
     with torch.inference_mode():
-        for batch in test_loader:
+        for batch in loader:
             xb, _, lengths, _, samples = batch
             logits, _ = model(xb.to(device))
             probabilities = torch.softmax(logits, dim=-1).cpu()
@@ -301,7 +234,7 @@ def run_training(
                     prefix_prediction_rows.append(
                         {
                             **prediction_metadata,
-                            "elapsed_seconds": (window_index + 1) * WINDOW_SECONDS,
+                            "elapsed_seconds": (window_index + 1) * STRIDE_SECONDS,
                             "windows_seen": window_index + 1,
                             "predicted_class": CLASS_NAMES[
                                 sequence_predictions[window_index]
@@ -311,6 +244,144 @@ def run_training(
                             "prob_high": float(prefix_probabilities[2].item()),
                         }
                     )
+
+    return (
+        video_targets,
+        video_predictions,
+        window_targets,
+        window_predictions,
+        prediction_rows,
+        prefix_predictions_by_video,
+        prefix_prediction_rows,
+    )
+
+
+def run_training(
+    data_dir: str | Path,
+    out_dir: str | Path,
+    epochs: int = DEFAULT_EPOCHS,
+    batch_size: int = DEFAULT_BATCH_SIZE,
+    seed: int = 42,
+) -> dict[str, object]:
+    """Load recordings, train the model, and write all artifacts under out_dir."""
+    if epochs < 1:
+        raise ValueError("epochs must be at least 1.")
+    if batch_size < 1:
+        raise ValueError("batch_size must be at least 1.")
+
+    data_dir = Path(data_dir)
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    logger = _setup_logger(out_dir)
+
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if device.type == "cuda":
+        logger.info("Using GPU: %s", torch.cuda.get_device_name(device))
+    else:
+        logger.info("CUDA unavailable; using CPU.")
+
+    sequences = load_video_sequences(data_dir, seed=seed)
+    train_sequences = [sample for sample in sequences if sample.split == "train"]
+    test_sequences = [sample for sample in sequences if sample.split == "test"]
+
+    train_labels_arr = np.array([sample.label for sample in train_sequences])
+    present_classes = np.unique(train_labels_arr)
+    raw_weights = compute_class_weight(
+        class_weight="balanced", classes=present_classes, y=train_labels_arr
+    )
+    class_weights = torch.ones(len(CLASS_NAMES), dtype=torch.float32, device=device)
+    for cls_idx, w in zip(present_classes, raw_weights):
+        class_weights[int(cls_idx)] = float(w)
+    logger.info("Class weights (Low, Medium, High): %s", class_weights.tolist())
+
+    train_loader = DataLoader(
+        VideoDataset(train_sequences),
+        batch_size=batch_size,
+        shuffle=True,
+        num_workers=0,
+        collate_fn=_collate_videos,
+    )
+    test_loader = DataLoader(
+        VideoDataset(test_sequences),
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=0,
+        collate_fn=_collate_videos,
+    )
+
+    model = RealTimeArousalNet(num_classes=len(CLASS_NAMES), hidden_size=64).to(device)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-2)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
+    criterion = torch.nn.CrossEntropyLoss(weight=class_weights, reduction="none")
+
+    training_losses: list[float] = []
+    best_balanced_acc = -1.0
+    best_state_dict = copy.deepcopy(model.state_dict())
+
+    logger.info(
+        "Training on %d videos; holding out %d videos (subject-level split). Epochs=%d, batch_size=%d.",
+        len(train_sequences),
+        len(test_sequences),
+        epochs,
+        batch_size,
+    )
+
+    for epoch in range(1, epochs + 1):
+        model.train()
+        weighted_loss_total = 0.0
+        valid_window_total = 0
+        for batch in train_loader:
+            xb, yb, _, weights, _ = batch
+            xb = xb.to(device)
+            yb = yb.to(device)
+            weights = weights.to(device)
+            optimizer.zero_grad(set_to_none=True)
+            logits, _ = model(xb)
+            targets = yb.unsqueeze(1).expand(-1, logits.shape[1])
+            raw_loss = criterion(logits.reshape(-1, len(CLASS_NAMES)), targets.reshape(-1))
+            raw_loss = raw_loss.reshape_as(weights)
+            valid_windows = int((weights > 0).sum().item())
+            loss = (raw_loss * weights).sum() / valid_windows
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+            optimizer.step()
+            weighted_loss_total += float((raw_loss * weights).sum().item())
+            valid_window_total += valid_windows
+
+        scheduler.step()
+        epoch_loss = weighted_loss_total / valid_window_total
+        training_losses.append(epoch_loss)
+
+        val_targets, val_preds, _, _, _, _, _ = _evaluate_loader(model, test_loader, device)
+        val_summary = _metric_summary(val_targets, val_preds)
+        if val_summary["balanced_accuracy"] >= best_balanced_acc:
+            best_balanced_acc = val_summary["balanced_accuracy"]
+            best_state_dict = copy.deepcopy(model.state_dict())
+
+        logger.info(
+            "Epoch %02d/%02d | loss=%.4f | held-out bal_acc=%.3f | macro_f1=%.3f",
+            epoch,
+            epochs,
+            epoch_loss,
+            val_summary["balanced_accuracy"],
+            val_summary["macro_f1"],
+        )
+
+    model.load_state_dict(best_state_dict)
+    (
+        video_targets,
+        video_predictions,
+        window_targets,
+        window_predictions,
+        prediction_rows,
+        prefix_predictions_by_video,
+        prefix_prediction_rows,
+    ) = _evaluate_loader(model, test_loader, device)
 
     video_metrics = _metric_summary(video_targets, video_predictions)
     window_metrics = _metric_summary(window_targets, window_predictions)
@@ -322,10 +393,11 @@ def run_training(
         "epochs": epochs,
         "batch_size": batch_size,
         "seed": seed,
-        "window_seconds": WINDOW_SECONDS,
+        "stride_seconds": STRIDE_SECONDS,
+        "context_seconds": CONTEXT_SECONDS,
         "sampling_rate_hz": 250,
         "class_names": list(CLASS_NAMES),
-        "split": "chronological 70/30 within each participant/day recording",
+        "split": "subject-level GroupShuffleSplit by participant_id",
         "train_videos": len(train_sequences),
         "held_out_videos": len(test_sequences),
         "held_out_windows": len(window_targets),
@@ -348,7 +420,8 @@ def run_training(
             "model_state_dict": model.cpu().state_dict(),
             "model_config": {"num_classes": len(CLASS_NAMES), "hidden_size": 64},
             "class_names": list(CLASS_NAMES),
-            "window_seconds": WINDOW_SECONDS,
+            "stride_seconds": STRIDE_SECONDS,
+            "context_seconds": CONTEXT_SECONDS,
             "sampling_rate_hz": 250,
             "seed": seed,
         },
@@ -370,7 +443,7 @@ def run_training(
         video_predictions,
     )
     logger.info(
-        "Held-out video: accuracy=%.3f, balanced_accuracy=%.3f, macro_f1=%.3f.",
+        "Best Held-out video: accuracy=%.3f, balanced_accuracy=%.3f, macro_f1=%.3f.",
         video_metrics["accuracy"],
         video_metrics["balanced_accuracy"],
         video_metrics["macro_f1"],

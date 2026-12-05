@@ -2,7 +2,30 @@ import logging
 
 import pandas as pd
 
-from AROUSA_PREDICTION.load_signals import _labeled_video_events
+from AROUSA_PREDICTION.load_signals import _labeled_video_events, _recordings
+
+
+def test_recordings_only_includes_preprocessed(tmp_path):
+    preprocessed = (
+        tmp_path
+        / "PREPROCESSED"
+        / "P001"
+        / "P001_day-1_task-emotion-video_multimodal.bdf"
+    )
+    curated = (
+        tmp_path
+        / "CURATED"
+        / "P001"
+        / "P001_day-1_task-emotion-video_multimodal.bdf"
+    )
+    preprocessed.parent.mkdir(parents=True)
+    curated.parent.mkdir(parents=True)
+    preprocessed.touch()
+    curated.touch()
+
+    recordings = _recordings(tmp_path)
+
+    assert recordings == {("P001", 1, "emotion-video"): preprocessed}
 
 
 def test_missing_labeled_markers_are_warned_and_skipped(caplog):

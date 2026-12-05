@@ -41,6 +41,16 @@ class VideoSequence:
     split: str
 
 
+@dataclass(frozen=True)
+class RestingBaseline:
+    """Per-channel resting-state statistics used to normalize model inputs."""
+
+    sampling_rate: float
+    signal_names: tuple[str, str, str]
+    mean: np.ndarray
+    std: np.ndarray
+
+
 def _arousal_class(value: object) -> tuple[float, int] | None:
     rating = pd.to_numeric(value, errors="coerce")
     if pd.isna(rating):
@@ -68,21 +78,19 @@ def _marker_code(value: object) -> int | None:
 
 def _recordings(data_dir: Path) -> dict[tuple[str, int, str], Path]:
     recordings: dict[tuple[str, int, str], Path] = {}
-    # Prefer PREPROCESSED when both versions of a participant/day are present.
-    for folder in ("PREPROCESSED", "CURATED"):
-        base = data_dir / folder
-        if not base.is_dir():
+    base = data_dir / "PREPROCESSED"
+    if not base.is_dir():
+        return recordings
+    for path in sorted(base.glob("P*/P*_day-*_task-*_multimodal.bdf")):
+        match = RECORDING_PATTERN.fullmatch(path.name)
+        if match is None:
             continue
-        for path in sorted(base.glob("P*/P*_day-*_task-*_multimodal.bdf")):
-            match = RECORDING_PATTERN.fullmatch(path.name)
-            if match is None:
-                continue
-            key = (
-                match.group("participant"),
-                int(match.group("day")),
-                match.group("task"),
-            )
-            recordings.setdefault(key, path)
+        key = (
+            match.group("participant"),
+            int(match.group("day")),
+            match.group("task"),
+        )
+        recordings[key] = path
     return recordings
 
 
@@ -127,7 +135,8 @@ def _load_recording(path: Path) -> tuple[float, pd.DataFrame, pd.DataFrame, list
     return sampling_rate, signals, channels, events
 
 
-def _resting_baseline(path: Path) -> tuple[float, np.ndarray, np.ndarray]:
+def calculate_resting_baseline(path: str | Path) -> RestingBaseline:
+    """Calculate the training-compatible baseline from an eyes-closed recording."""
     sampling_rate, signals, channels, events = _load_recording(path)
     signal_names = _signal_names(channels)
     starts = [time_s for time_s, code in events if code == 10004]
@@ -150,7 +159,17 @@ def _resting_baseline(path: Path) -> tuple[float, np.ndarray, np.ndarray]:
         baseline = baseline[:, int(5 * sampling_rate) :]
     mean = baseline.mean(axis=1)
     std = baseline.std(axis=1) + 1e-6
-    return sampling_rate, mean, std
+    return RestingBaseline(
+        sampling_rate=sampling_rate,
+        signal_names=tuple(signal_names),
+        mean=mean,
+        std=std,
+    )
+
+
+def _resting_baseline(path: Path) -> tuple[float, np.ndarray, np.ndarray]:
+    baseline = calculate_resting_baseline(path)
+    return baseline.sampling_rate, baseline.mean, baseline.std
 
 
 def _labeled_video_events(
@@ -313,8 +332,7 @@ def load_video_sequences(data_dir: Path) -> list[VideoSequence]:
     )
     if not video_keys:
         raise FileNotFoundError(
-            f"No emotion-video BDFs found under {data_dir / 'PREPROCESSED'} "
-            f"or {data_dir / 'CURATED'}."
+            f"No emotion-video BDFs found under {data_dir / 'PREPROCESSED'}."
         )
 
     sequences: list[VideoSequence] = []

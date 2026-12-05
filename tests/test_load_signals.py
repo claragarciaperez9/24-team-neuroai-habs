@@ -1,8 +1,28 @@
 import logging
 
+import numpy as np
 import pandas as pd
 
-from AROUSA_PREDICTION.load_signals import _labeled_video_events, _recordings
+from AROUSA_PREDICTION.load_signals import (
+    VideoSequence,
+    _chronological_split,
+    _labeled_video_events,
+    _recordings,
+)
+
+
+def _video(participant_id, day, order):
+    return VideoSequence(
+        signals=np.empty((1, 3, 2500), dtype=np.float32),
+        participant_id=participant_id,
+        day=day,
+        order=order,
+        start_marker=order * 2,
+        end_marker=order * 2 + 1,
+        rating_arousal=5.0,
+        label=1,
+        split="train",
+    )
 
 
 def test_recordings_only_includes_preprocessed(tmp_path):
@@ -46,3 +66,37 @@ def test_missing_labeled_markers_are_warned_and_skipped(caplog):
     assert intervals[0][1:3] == (10614, 10615)
     assert "P193 day 2" in caplog.text
     assert "11216, 11217" in caplog.text
+
+
+def test_chronological_split_keeps_each_recording_ordered_and_separate():
+    sequences = [
+        _video("P001", 1, order)
+        for order in reversed(range(10))
+    ] + [_video("P001", 2, 0), _video("P002", 1, 0)]
+
+    split_sequences = _chronological_split(sequences)
+    split_by_group = {}
+    for sequence in split_sequences:
+        split_by_group.setdefault((sequence.participant_id, sequence.day), []).append(
+            sequence
+        )
+
+    first_recording = sorted(split_by_group[("P001", 1)], key=lambda item: item.order)
+    assert [sequence.split for sequence in first_recording] == [
+        "train",
+        "train",
+        "train",
+        "train",
+        "train",
+        "train",
+        "train",
+        "test",
+        "test",
+        "test",
+    ]
+    assert {
+        sequence.split for sequence in split_by_group[("P001", 2)]
+    } == {"train"}
+    assert {
+        sequence.split for sequence in split_by_group[("P002", 1)]
+    } == {"train"}

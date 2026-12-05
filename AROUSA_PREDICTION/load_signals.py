@@ -12,7 +12,6 @@ import re
 import numpy as np
 import pandas as pd
 from scipy.signal import butter, resample_poly, sosfilt
-from sklearn.model_selection import GroupShuffleSplit
 
 from .bdf_loader import load_bdf
 
@@ -340,9 +339,29 @@ def _video_windows(
     return windows
 
 
-def load_video_sequences(
-    data_dir: Path, test_size: float = 0.25, seed: int = 42
-) -> list[VideoSequence]:
+def _chronological_split(sequences: list[VideoSequence]) -> list[VideoSequence]:
+    groups: dict[tuple[str, int], list[int]] = defaultdict(list)
+    for index, sequence in enumerate(sequences):
+        groups[(sequence.participant_id, sequence.day)].append(index)
+
+    split_sequences = list(sequences)
+    for indices in groups.values():
+        ordered_indices = sorted(indices, key=lambda index: sequences[index].order)
+        if len(ordered_indices) == 1:
+            train_count = 1
+        else:
+            train_count = min(
+                max(int(len(ordered_indices) * 0.7), 1), len(ordered_indices) - 1
+            )
+        for position, index in enumerate(ordered_indices):
+            split_sequences[index] = replace(
+                sequences[index],
+                split="train" if position < train_count else "test",
+            )
+    return split_sequences
+
+
+def load_video_sequences(data_dir: Path) -> list[VideoSequence]:
     """Load each labeled video as causal 10s context windows stepped every 2s."""
     data_dir = Path(data_dir)
     labels_path = data_dir / "labels_train.csv"
@@ -464,29 +483,15 @@ def load_video_sequences(
     if not sequences:
         raise ValueError("No valid video sequences were loaded.")
 
-    participants = np.array([seq.participant_id for seq in sequences])
-    unique_participants = np.unique(participants)
-    if len(unique_participants) < 2:
-        raise ValueError(
-            "Need at least 2 distinct participants to perform a subject-level split."
-        )
-
-    splitter = GroupShuffleSplit(n_splits=1, test_size=test_size, random_state=seed)
-    _, test_indices = next(splitter.split(sequences, groups=participants))
-    test_index_set = set(test_indices.tolist())
-
-    sequences = [
-        replace(seq, split="test" if idx in test_index_set else "train")
-        for idx, seq in enumerate(sequences)
-    ]
+    sequences = _chronological_split(sequences)
 
     train_count = sum(sequence.split == "train" for sequence in sequences)
     test_count = sum(sequence.split == "test" for sequence in sequences)
     LOGGER.info(
-        "Prepared %d videos (%d train, %d test) across %d participant(s).",
+        "Prepared %d videos (%d train, %d test) using chronological 70/30 splits "
+        "within participant/day recordings.",
         len(sequences),
         train_count,
         test_count,
-        len(unique_participants),
     )
     return sequences

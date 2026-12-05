@@ -82,21 +82,29 @@ The `AROUSA_PREDICTION/` package turns the real-time decoding notebook into a
 reusable training and prediction pipeline:
 
 - `load_signals.py` matches video marker pairs to `rating_arousal`, extracts
-  ECG, respiration and GSR, normalizes each participant/day with its
-  eyes-closed resting-state interval, and creates 2-second windows at 250 Hz.
-- `train.py` trains the CNN-GRU and evaluates later videos, using a chronological
+  ECG, respiration and GSR, causally filters the signals, normalizes each
+  participant/day with its eyes-closed resting-state interval, and creates
+  10-second context windows at 250 Hz with a 2-second stride.
+- `train.py` trains the CNN-GRU and evaluates later videos using a chronological
   70/30 split within each participant/day recording.
 - `model.py` defines the CNN-GRU and exposes `load_model` / `predict_video` for
-  predictions from a saved checkpoint.
+  predictions from a saved checkpoint. `predict_window` supports incremental
+  inference while carrying the GRU state from one window to the next.
+- `streamlit_demo.py` provides a local dashboard: it calculates and saves
+  eyes-closed baseline statistics, then replays an annotated recording and
+  displays Low/Medium/High probabilities every 2 seconds using the rolling
+  10-second causal context. The included P009 recordings are suitable for a
+  demonstration.
 - Root `process.py` connects the package to the HABS workflow.
 
 The input data root must contain `labels_train.csv` and matching
 `PREPROCESSED/P*/` or `CURATED/P*/` emotion-video and resting-state BDFs,
-including their `.record_map` sidecars. Arousal is grouped into Low (1–3),
-Medium (4–7), and High (8–9). Trials without ratings or without matching
+including their `.record_map` sidecars. Arousal is grouped into Low (1–3.5),
+Medium (>3.5–<6.5), and High (6.5–9). Trials without ratings or without matching
 recording markers are excluded with a log message.
-This split measures performance on later videos for participants seen during
-training; it is not an unseen-participant evaluation.
+The chronological split trains on the first 70% of videos in each participant/day
+recording and evaluates on the remaining videos. Training retains the current
+10-second context, 2-second stride, and 35-epoch default.
 
 The HABS workflow writes the model checkpoint, `predictions.csv` (final-window
 predictions), `prefix_predictions.csv` (a prediction after each cumulative
@@ -108,6 +116,27 @@ checkpoint's metrics. To run locally from the repository root:
 ```bash
 python -m AROUSA_PREDICTION.train --data-dir ./data --out-dir ./out
 ```
+
+### Live arousal demo
+
+Install the optional dashboard dependency, then launch the local app from the
+repository root:
+
+```bash
+pip install -r AROUSA_PREDICTION/demo-requirements.txt
+python -m AROUSA_PREDICTION.train --data-dir ./data --out-dir ./results/arousal-demo-model
+python -m streamlit run AROUSA_PREDICTION/streamlit_demo.py
+```
+
+In the dashboard, choose a participant and day, calculate and save the
+eyes-closed baseline, load the video recording, select a marker-bounded trial,
+and start the replay. The default P009 dataset is selected automatically.
+Train the current 10-second-context model first; older 2-second checkpoints are
+not compatible with this preprocessing. Saved baseline JSON files go to
+`results/demo_baselines/`. This demo replays BDF recordings at
+two-second intervals; connecting a physical sensor requires a device-specific
+acquisition adapter. The model is a research prototype and is not clinically
+validated.
 
 ## 4 · Run it on your machine
 

@@ -62,9 +62,9 @@ def _arousal_class(value: object) -> tuple[float, int] | None:
     rating = float(rating)
     if not 1 <= rating <= 9:
         raise ValueError(f"Arousal rating must be in [1, 9], got {rating}.")
-    if rating <= 3:
+    if rating <= 3.5:
         return rating, 0
-    if rating < 7:
+    if rating < 7.5:
         return rating, 1
     return rating, 2
 
@@ -81,7 +81,7 @@ def _marker_code(value: object) -> int | None:
 
 def _recordings(data_dir: Path) -> dict[tuple[str, int, str], Path]:
     recordings: dict[tuple[str, int, str], Path] = {}
-    for folder in ("PREPROCESSED", "CURATED"):
+    for folder in ("PREPROCESSED"):
         base = data_dir / folder
         if not base.is_dir():
             continue

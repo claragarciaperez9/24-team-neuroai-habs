@@ -285,7 +285,7 @@ def run_training(
     else:
         logger.info("CUDA unavailable; using CPU.")
 
-    sequences = load_video_sequences(data_dir)
+    sequences = load_video_sequences(data_dir, seed=seed)
     train_sequences = [sample for sample in sequences if sample.split == "train"]
     test_sequences = [sample for sample in sequences if sample.split == "test"]
 
@@ -324,8 +324,7 @@ def run_training(
     best_state_dict = copy.deepcopy(model.state_dict())
 
     logger.info(
-        "Training on %d videos; holding out %d videos (chronological 70/30 split "
-        "within participant/day recordings). Epochs=%d, batch_size=%d.",
+        "Training on %d videos; holding out %d videos (subject-level split). Epochs=%d, batch_size=%d.",
         len(train_sequences),
         len(test_sequences),
         epochs,
@@ -398,7 +397,7 @@ def run_training(
         "context_seconds": CONTEXT_SECONDS,
         "sampling_rate_hz": 250,
         "class_names": list(CLASS_NAMES),
-        "split": "chronological 70/30 within each participant/day recording",
+        "split": "subject-level GroupShuffleSplit by participant_id",
         "train_videos": len(train_sequences),
         "held_out_videos": len(test_sequences),
         "held_out_windows": len(window_targets),

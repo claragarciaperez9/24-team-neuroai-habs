@@ -12,13 +12,14 @@ import re
 import numpy as np
 import pandas as pd
 from scipy.signal import butter, resample_poly, sosfilt
+from sklearn.model_selection import GroupShuffleSplit
 
 from .bdf_loader import load_bdf
 
 LOGGER = logging.getLogger(__name__)
 TARGET_FS = 250
 STRIDE_SECONDS = 2
-CONTEXT_SECONDS = 10
+CONTEXT_SECONDS = 6
 STRIDE_SAMPLES = TARGET_FS * STRIDE_SECONDS
 CONTEXT_SAMPLES = TARGET_FS * CONTEXT_SECONDS
 CLASS_NAMES = ("Low", "Medium", "High")
@@ -312,7 +313,7 @@ def _video_windows(
     mean: np.ndarray,
     std: np.ndarray,
 ) -> np.ndarray:
-    """Extract causal 10s context windows every 2s (shape: [steps, 3, CONTEXT_SAMPLES])."""
+    """Extract causal 6s context windows every 2s (shape: [steps, 3, CONTEXT_SAMPLES])."""
     start_idx = max(0, min(int(np.ceil(start_s * sampling_rate)), filtered_values.shape[1]))
     end_idx = max(start_idx, min(int(np.ceil(end_s * sampling_rate)), filtered_values.shape[1]))
     segment = filtered_values[:, start_idx:end_idx]
@@ -333,36 +334,16 @@ def _video_windows(
         end_sample = (step + 1) * STRIDE_SAMPLES
         begin_sample = max(0, end_sample - CONTEXT_SAMPLES)
         chunk = resampled[:, begin_sample:end_sample]
-        # Left-pad with zeros (baseline mean) during the initial seconds (< 10s)
+        # Left-pad with zeros (baseline mean) during the initial seconds (< 6s)
         windows[step, :, CONTEXT_SAMPLES - chunk.shape[1] :] = chunk
 
     return windows
 
 
-def _chronological_split(sequences: list[VideoSequence]) -> list[VideoSequence]:
-    groups: dict[tuple[str, int], list[int]] = defaultdict(list)
-    for index, sequence in enumerate(sequences):
-        groups[(sequence.participant_id, sequence.day)].append(index)
-
-    split_sequences = list(sequences)
-    for indices in groups.values():
-        ordered_indices = sorted(indices, key=lambda index: sequences[index].order)
-        if len(ordered_indices) == 1:
-            train_count = 1
-        else:
-            train_count = min(
-                max(int(len(ordered_indices) * 0.7), 1), len(ordered_indices) - 1
-            )
-        for position, index in enumerate(ordered_indices):
-            split_sequences[index] = replace(
-                sequences[index],
-                split="train" if position < train_count else "test",
-            )
-    return split_sequences
-
-
-def load_video_sequences(data_dir: Path) -> list[VideoSequence]:
-    """Load each labeled video as causal 10s context windows stepped every 2s."""
+def load_video_sequences(
+    data_dir: Path, test_size: float = 0.25, seed: int = 42
+) -> list[VideoSequence]:
+    """Load each labeled video as causal 6s context windows stepped every 2s."""
     data_dir = Path(data_dir)
     labels_path = data_dir / "labels_train.csv"
     if not labels_path.is_file():
@@ -483,15 +464,29 @@ def load_video_sequences(data_dir: Path) -> list[VideoSequence]:
     if not sequences:
         raise ValueError("No valid video sequences were loaded.")
 
-    sequences = _chronological_split(sequences)
+    participants = np.array([seq.participant_id for seq in sequences])
+    unique_participants = np.unique(participants)
+    if len(unique_participants) < 2:
+        raise ValueError(
+            "Need at least 2 distinct participants to perform a subject-level split."
+        )
+
+    splitter = GroupShuffleSplit(n_splits=1, test_size=test_size, random_state=seed)
+    _, test_indices = next(splitter.split(sequences, groups=participants))
+    test_index_set = set(test_indices.tolist())
+
+    sequences = [
+        replace(seq, split="test" if idx in test_index_set else "train")
+        for idx, seq in enumerate(sequences)
+    ]
 
     train_count = sum(sequence.split == "train" for sequence in sequences)
     test_count = sum(sequence.split == "test" for sequence in sequences)
     LOGGER.info(
-        "Prepared %d videos (%d train, %d test) using chronological 70/30 splits "
-        "within participant/day recordings.",
+        "Prepared %d videos (%d train, %d test) across %d participant(s).",
         len(sequences),
         train_count,
         test_count,
+        len(unique_participants),
     )
     return sequences

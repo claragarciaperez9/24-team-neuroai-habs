@@ -10,7 +10,7 @@ import torch.nn as nn
 
 
 class MultiModalBranchCNN(nn.Module):
-    """Encode one 10-second causal [ECG, respiration, GSR] window into 96 features."""
+    """Encode one 6-second causal [ECG, respiration, GSR] window into 96 features."""
 
     def __init__(self) -> None:
         super().__init__()
@@ -27,7 +27,7 @@ class MultiModalBranchCNN(nn.Module):
         self.ecg_pool_max = nn.AdaptiveMaxPool1d(4)
         self.ecg_proj = nn.Linear(32 * 8, 48)
 
-        # Respiration branch: captures ~2-3 full respiratory cycles inside 10s
+        # Respiration branch: captures about 1-2 full respiratory cycles inside 6s
         self.resp_net = nn.Sequential(
             nn.Conv1d(1, 16, kernel_size=51, stride=8, padding=25),
             nn.GroupNorm(4, 16),
@@ -39,7 +39,7 @@ class MultiModalBranchCNN(nn.Module):
             nn.Flatten(),
         )
 
-        # GSR branch: captures phasic SCR rise and recovery across 10s
+        # GSR branch: captures phasic SCR rise and recovery across 6s
         self.gsr_net = nn.Sequential(
             nn.Conv1d(1, 16, kernel_size=101, stride=10, padding=50),
             nn.GroupNorm(4, 16),
@@ -148,7 +148,7 @@ def predict_window(
     hidden_state: torch.Tensor | None = None,
     device: torch.device | str | None = None,
 ) -> tuple[int, torch.Tensor, torch.Tensor]:
-    """Predict one normalized 10s (ECG, respiration, GSR) context window, carrying GRU state."""
+    """Predict one normalized 6s (ECG, respiration, GSR) context window, carrying GRU state."""
     target_device = torch.device(device or next(model.parameters()).device)
     sample = torch.as_tensor(window, dtype=torch.float32)
     if sample.ndim != 2 or sample.shape[0] != 3 or sample.shape[1] == 0:

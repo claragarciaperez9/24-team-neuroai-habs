@@ -19,7 +19,7 @@ from .bdf_loader import load_bdf
 LOGGER = logging.getLogger(__name__)
 TARGET_FS = 250
 STRIDE_SECONDS = 2
-CONTEXT_SECONDS = 6
+CONTEXT_SECONDS = 10
 STRIDE_SAMPLES = TARGET_FS * STRIDE_SECONDS
 CONTEXT_SAMPLES = TARGET_FS * CONTEXT_SECONDS
 CLASS_NAMES = ("Low", "Medium", "High")
@@ -62,9 +62,9 @@ def _arousal_class(value: object) -> tuple[float, int] | None:
     rating = float(rating)
     if not 1 <= rating <= 9:
         raise ValueError(f"Arousal rating must be in [1, 9], got {rating}.")
-    if rating <= 3.5:
+    if rating <= 3:
         return rating, 0
-    if rating < 6.5:
+    if rating < 7:
         return rating, 1
     return rating, 2
 
@@ -313,7 +313,7 @@ def _video_windows(
     mean: np.ndarray,
     std: np.ndarray,
 ) -> np.ndarray:
-    """Extract causal 6s context windows every 2s (shape: [steps, 3, CONTEXT_SAMPLES])."""
+    """Extract causal 10s context windows every 2s (shape: [steps, 3, CONTEXT_SAMPLES])."""
     start_idx = max(0, min(int(np.ceil(start_s * sampling_rate)), filtered_values.shape[1]))
     end_idx = max(start_idx, min(int(np.ceil(end_s * sampling_rate)), filtered_values.shape[1]))
     segment = filtered_values[:, start_idx:end_idx]
@@ -334,16 +334,35 @@ def _video_windows(
         end_sample = (step + 1) * STRIDE_SAMPLES
         begin_sample = max(0, end_sample - CONTEXT_SAMPLES)
         chunk = resampled[:, begin_sample:end_sample]
-        # Left-pad with zeros (baseline mean) during the initial seconds (< 6s)
+        # Left-pad with zeros (baseline mean) during the initial seconds (< 10s)
         windows[step, :, CONTEXT_SAMPLES - chunk.shape[1] :] = chunk
 
     return windows
 
 
+def _subject_level_split(
+    sequences: list[VideoSequence], test_size: float = 0.25, seed: int = 42
+) -> list[VideoSequence]:
+    participants = np.array([sequence.participant_id for sequence in sequences])
+    unique_participants = np.unique(participants)
+    if len(unique_participants) < 2:
+        raise ValueError(
+            "Need at least 2 distinct participants to perform a subject-level split."
+        )
+
+    splitter = GroupShuffleSplit(n_splits=1, test_size=test_size, random_state=seed)
+    _, test_indices = next(splitter.split(sequences, groups=participants))
+    test_index_set = set(test_indices.tolist())
+    return [
+        replace(sequence, split="test" if index in test_index_set else "train")
+        for index, sequence in enumerate(sequences)
+    ]
+
+
 def load_video_sequences(
     data_dir: Path, test_size: float = 0.25, seed: int = 42
 ) -> list[VideoSequence]:
-    """Load each labeled video as causal 6s context windows stepped every 2s."""
+    """Load each labeled video as causal 10s context windows stepped every 2s."""
     data_dir = Path(data_dir)
     labels_path = data_dir / "labels_train.csv"
     if not labels_path.is_file():
@@ -464,21 +483,7 @@ def load_video_sequences(
     if not sequences:
         raise ValueError("No valid video sequences were loaded.")
 
-    participants = np.array([seq.participant_id for seq in sequences])
-    unique_participants = np.unique(participants)
-    if len(unique_participants) < 2:
-        raise ValueError(
-            "Need at least 2 distinct participants to perform a subject-level split."
-        )
-
-    splitter = GroupShuffleSplit(n_splits=1, test_size=test_size, random_state=seed)
-    _, test_indices = next(splitter.split(sequences, groups=participants))
-    test_index_set = set(test_indices.tolist())
-
-    sequences = [
-        replace(seq, split="test" if idx in test_index_set else "train")
-        for idx, seq in enumerate(sequences)
-    ]
+    sequences = _subject_level_split(sequences, test_size=test_size, seed=seed)
 
     train_count = sum(sequence.split == "train" for sequence in sequences)
     test_count = sum(sequence.split == "test" for sequence in sequences)
@@ -487,6 +492,6 @@ def load_video_sequences(
         len(sequences),
         train_count,
         test_count,
-        len(unique_participants),
+        len({sequence.participant_id for sequence in sequences}),
     )
     return sequences

@@ -84,7 +84,7 @@ reusable training and prediction pipeline:
 - `load_signals.py` matches video marker pairs to `rating_arousal`, extracts
   ECG, respiration and GSR, causally filters the signals, normalizes each
   participant/day with its eyes-closed resting-state interval, and creates
-  6-second context windows at 250 Hz with a 2-second stride.
+  10-second context windows at 250 Hz with a 2-second stride.
 - `train.py` trains the CNN-GRU and evaluates held-out participants using a
   subject-level split.
 - `model.py` defines the CNN-GRU and exposes `load_model` / `predict_video` for
@@ -93,7 +93,7 @@ reusable training and prediction pipeline:
 - `streamlit_demo.py` provides a local dashboard: it calculates and saves
   eyes-closed baseline statistics, then replays an annotated recording and
   displays Low/Medium/High probabilities every 2 seconds using the rolling
-  6-second causal context. The included P009 recordings are suitable for a
+  10-second causal context. The included P009 recordings are suitable for a
   demonstration.
 - Root `process.py` connects the package to the HABS workflow.
 
@@ -102,7 +102,9 @@ The input data root must contain `labels_train.csv` and matching
 including their `.record_map` sidecars. Arousal is grouped into Low (1–3.5),
 Medium (>3.5–<6.5), and High (6.5–9). Trials without ratings or without matching
 recording markers are excluded with a log message.
-The subject-level split evaluates generalization to held-out participants.
+The subject-level split holds out participants, keeping all videos and sessions
+from each participant together. Training uses a 10-second context, 2-second
+stride, and 35-epoch default.
 
 The HABS workflow writes the model checkpoint, `predictions.csv` (final-window
 predictions), `prefix_predictions.csv` (a prediction after each cumulative
@@ -129,7 +131,7 @@ python -m streamlit run AROUSA_PREDICTION/streamlit_demo.py
 In the dashboard, choose a participant and day, calculate and save the
 eyes-closed baseline, load the video recording, select a marker-bounded trial,
 and start the replay. The default P009 dataset is selected automatically.
-Train the current 6-second-context model first; older 2-second checkpoints are
+Train the current 10-second-context model first; older 2-second checkpoints are
 not compatible with this preprocessing. Saved baseline JSON files go to
 `results/demo_baselines/`. This demo replays BDF recordings at
 two-second intervals; connecting a physical sensor requires a device-specific

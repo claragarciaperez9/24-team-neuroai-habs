@@ -324,7 +324,8 @@ def run_training(
     best_state_dict = copy.deepcopy(model.state_dict())
 
     logger.info(
-        "Training on %d videos; holding out %d videos (subject-level split). Epochs=%d, batch_size=%d.",
+        "Training on %d videos; holding out %d videos (subject-level split). "
+        "Epochs=%d, batch_size=%d.",
         len(train_sequences),
         len(test_sequences),
         epochs,

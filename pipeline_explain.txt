@@ -1,0 +1,28 @@
+Baseline: For each participant/day, it finds the eyes-closed resting interval using markers 10004–10005. If that interval is longer than 10 seconds, it discards its first 5 seconds, then calculates a mean and standard deviation for ECG, respiration, and GSR. Those statistics normalize that recording’s video signals.
+
+Video sample: Marker pairs locate each video. The notebook’s timing rule is: start at the video marker for the first video, and 1 second before the start marker for later videos; end 5 seconds after the video’s end marker. The end is clipped to the recording. So the +5s is after the video end, not five seconds after its start. The arousal rating is mapped to Low (1–3), Medium (4–7), or High (8–9).
+
+Windows: ECG, respiration, and GSR are normalized, resampled to 250 Hz, and divided into non-overlapping 2-second windows. Each window contains 500 samples per channel. Any remainder shorter than 2 seconds is dropped.
+
+A video with T complete windows has shape (T, 3, 500). The batcher pads videos to the longest sequence in that batch, giving (B, T_max, 3, 500). Here B is the batch size; padded windows are masked out of the loss.
+
+A video with T complete windows has shape (T, 3, 500). The batcher pads videos to the longest sequence in that batch, giving (B, T_max, 3, 500). Here B is the batch size; padded windows are masked out of the loss.
+
+As we have enough signal to use the brut data, we send the signal to the cnn and it creates features. The CNN encodes each window. It applies a separate 1D convolution branch to each signal:
+CNN branch	Main shape changes				Output per window
+ECG		(1,500) → (16,125) → (32,63) → max pool		32 features
+Respiration	(1,500) → (16,63) → (24,32) → average pool	24 features
+GSR		(1,500) → (16,50) → (24,25) → average pool	24 features
+
+The convolution filters look for local patterns at different scales. ECG uses shorter kernels; respiration and GSR use longer ones to capture slower changes. Pooling compresses each branch’s feature map to a fixed-size vector. The vectors concatenate to 80 features, then a linear layer, normalization, GELU activation, and dropout produce a 64-feature embedding per window. Across a batch, that is (B, T_max, 64). 
+
+linear layer produces three class logits per window: (B, T_max, 3).
+
+
+The GRU reads those embeddings in time order. Its hidden size is 64, so it produces a 64-value state for each window. A final linear layer maps each state to three logits—one each for Low, Medium, and High—giving (B, T_max, 3). Softmax converts logits to probabilities.
+
+Training applies the video’s class label to all its valid windows. The loss is cross-entropy per window; later windows in a video receive greater weight, and padded windows are excluded. Evaluation reports both window metrics and a video-level result using the last valid window.
+
+Causality and timing: The GRU is unidirectional, so it does not use later windows to predict an earlier one. But each CNN result requires the full two-second window. With non-overlapping windows, a streaming version could emit a prediction every 2 seconds, once each window is complete. The current helper does not run that live loop; it takes a complete video sequence and returns the probabilities for its last window.
+
+EVAL: The final-window prediction is the GRU’s output at the last valid 2-second window, after it has processed the whole extracted sequence for that video. Earlier outputs are cumulative: the 2s output uses the first window, the 4s output uses the first two, and so on. 

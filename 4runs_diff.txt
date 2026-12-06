@@ -1,0 +1,65 @@
+I’ll ground the descriptions in the run configurations and current model/pipeline code, and distinguish confirmed differences from details the metrics don’t identify.
+
+Read , lines 1 to 220
+Completed with input: {
+  "path": "C:\\Users\\Clara G\\OneDrive\\Escritorio\\24-team-neuroai-habs\\AROUSA_PREDICTION\\model.py",
+  "view_range": [
+    1,
+    220
+  ]
+}
+
+Read , lines 1 to 130
+Completed with input: {
+  "path": "C:\\Users\\Clara G\\OneDrive\\Escritorio\\24-team-neuroai-habs\\AROUSA_PREDICTION\\train.py",
+  "view_range": [
+    1,
+    130
+  ]
+}
+
+Read , lines 270 to 325
+Completed with input: {
+  "path": "C:\\Users\\Clara G\\OneDrive\\Escritorio\\24-team-neuroai-habs\\AROUSA_PREDICTION\\train.py",
+  "view_range": [
+    270,
+    325
+  ]
+}
+
+Read , lines 300 to 390
+Completed with input: {
+  "path": "C:\\Users\\Clara G\\OneDrive\\Escritorio\\24-team-neuroai-habs\\AROUSA_PREDICTION\\load_signals.py",
+  "view_range": [
+    300,
+    390
+  ]
+}
+
+## What the four runs are testing
+
+The current model is a **three-class arousal classifier** (Low, Medium, High). The code uses separate CNN branches to encode ECG, respiration, and GSR, fuses those features, then uses a GRU to model their sequence over time (`model.py`). The four runs appear to be experiments within that model family, rather than four entirely different model types.
+
+| Run | Data context and split | What it tells you |
+|---|---|---|
+| `Approach 1` | 2-second window setup, 15 epochs; chronological split within participant/day | A shorter-context, earlier baseline. Accuracy is 55.3%, but the model almost always predicts Medium: High recall is only 1.0%. |
+| `Approach 2` | 10-second causal context, stepped every 2 seconds; 35 epochs; same chronological split style | Adds longer temporal context and trains longer. It has the best balanced accuracy and macro-F1 of the four, and better High recall than Approach 1. |
+| `Approach 3` | Same recorded 10-second context / 2-second stride and 35 epochs as Approach 2; split by participant | Tests generalization to held-out participants. Its scores are lower than Approach 2’s, but this is the more relevant test if the model must work for people it has never seen. |
+| `New run` | Same recorded settings and subject-level split type as Approach 3 | Overall scores improve over Approach 3, but High recall and F1 decline. The run is better overall by macro-F1, but less effective at identifying High arousal. |
+
+In Approaches 2–4, “10-second context, every 2 seconds” means successive inputs overlap: the model gets a longer physiological history at each prediction step. The current signal loader describes that windowing approach in `load_signals.py`.
+
+## The main differences
+
+1. **Temporal input:** Approach 1 uses a 2-second window setup; the later runs use 10 seconds of causal context at 2-second steps.
+2. **Training duration:** Approach 1 ran for 15 epochs; the others ran for 35. Epoch count alone doesn’t establish why performance changed.
+3. **Evaluation split:** Approaches 1–2 test later segments from participants represented in training. Approaches 3 and the new run hold out participants, which tests a harder, different kind of generalization.
+4. **Class balance and likely data/label processing:** The held-out class counts differ, including between Approach 3 and the new run despite equal total video counts. That means their class-specific scores are not perfectly like-for-like. The metrics don’t identify the exact code or data change responsible.
+
+### Practical interpretation
+
+- If deployment is on **participants already represented in training**, Approach 2 is the strongest result—but the chronological split may overstate performance on truly new people.
+- If deployment is on **new participants**, compare Approach 3 with the new run. The new run has better overall macro-F1; Approach 3 detects the High class better.
+- If High-arousal detection is especially important, don’t select the new run based only on its overall score. Compare High recall/F1 and confirm the class labels and held-out examples are consistent across runs.
+
+The complete table and visualizations are in `results.ipynb`.

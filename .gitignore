@@ -11,6 +11,7 @@ habs-venv/
 # Local runs and generated output
 out/
 logs/
+results/demo_baselines/
 
 # Python and notebook caches
 __pycache__/

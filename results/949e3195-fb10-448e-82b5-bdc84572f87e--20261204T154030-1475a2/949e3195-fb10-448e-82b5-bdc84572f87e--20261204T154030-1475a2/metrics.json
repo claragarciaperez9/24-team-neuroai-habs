@@ -1,0 +1,118 @@
+{
+  "device": "cuda",
+  "epochs": 15,
+  "batch_size": 32,
+  "seed": 42,
+  "window_seconds": 2,
+  "sampling_rate_hz": 250,
+  "class_names": [
+    "Low",
+    "Medium",
+    "High"
+  ],
+  "split": "chronological 70/30 within each participant/day recording",
+  "train_videos": 13934,
+  "held_out_videos": 6243,
+  "held_out_windows": 48150,
+  "held_out_video_metrics_last_window": {
+    "accuracy": 0.5529392920070479,
+    "balanced_accuracy": 0.3362884638730457,
+    "macro_f1": 0.24452623448494834
+  },
+  "held_out_video_metrics_by_elapsed_seconds": [
+    {
+      "elapsed_seconds": 2,
+      "videos_evaluated": 6243,
+      "accuracy": 0.5514976773986865,
+      "balanced_accuracy": 0.3332365466511808,
+      "macro_f1": 0.23697432720765366
+    },
+    {
+      "elapsed_seconds": 4,
+      "videos_evaluated": 6243,
+      "accuracy": 0.5518180362005446,
+      "balanced_accuracy": 0.33357611070648213,
+      "macro_f1": 0.23752835642773582
+    },
+    {
+      "elapsed_seconds": 6,
+      "videos_evaluated": 6243,
+      "accuracy": 0.5521383950024027,
+      "balanced_accuracy": 0.33435364683477237,
+      "macro_f1": 0.23953605033819161
+    },
+    {
+      "elapsed_seconds": 8,
+      "videos_evaluated": 6243,
+      "accuracy": 0.5530994714079769,
+      "balanced_accuracy": 0.33610229245565787,
+      "macro_f1": 0.2435396155107149
+    },
+    {
+      "elapsed_seconds": 10,
+      "videos_evaluated": 6230,
+      "accuracy": 0.5531300160513644,
+      "balanced_accuracy": 0.33658309612172577,
+      "macro_f1": 0.2445219009979617
+    },
+    {
+      "elapsed_seconds": 12,
+      "videos_evaluated": 5834,
+      "accuracy": 0.5541652382584847,
+      "balanced_accuracy": 0.33667120702091724,
+      "macro_f1": 0.24528353173254902
+    },
+    {
+      "elapsed_seconds": 14,
+      "videos_evaluated": 5768,
+      "accuracy": 0.5558252427184466,
+      "balanced_accuracy": 0.3367933934078577,
+      "macro_f1": 0.2458172858645917
+    },
+    {
+      "elapsed_seconds": 16,
+      "videos_evaluated": 5346,
+      "accuracy": 0.5520014964459409,
+      "balanced_accuracy": 0.3363192450194097,
+      "macro_f1": 0.2443757513537627
+    }
+  ],
+  "held_out_window_metrics": {
+    "accuracy": 0.552938733125649,
+    "balanced_accuracy": 0.3354179918038329,
+    "macro_f1": 0.242124952651902
+  },
+  "held_out_video_classification_report": {
+    "Low": {
+      "precision": 0.125,
+      "recall": 0.0007012622720897616,
+      "f1-score": 0.001394700139470014,
+      "support": 1426.0
+    },
+    "Medium": {
+      "precision": 0.5536404639175257,
+      "recall": 0.9979674796747967,
+      "f1-score": 0.712184003315375,
+      "support": 3444.0
+    },
+    "High": {
+      "precision": 0.5185185185185185,
+      "recall": 0.010196649672250545,
+      "f1-score": 0.02,
+      "support": 1373.0
+    },
+    "accuracy": 0.5529392920070479,
+    "macro avg": {
+      "precision": 0.39905299414534806,
+      "recall": 0.3362884638730457,
+      "f1-score": 0.24452623448494834,
+      "support": 6243.0
+    },
+    "weighted avg": {
+      "precision": 0.44800795829855594,
+      "recall": 0.5529392920070479,
+      "f1-score": 0.3975989988494371,
+      "support": 6243.0
+    }
+  }
+}
